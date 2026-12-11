@@ -48,12 +48,11 @@ class TiktokVideoDownloader(BaseDownloader):
             'outtmpl': f'{self.download_dir}/%(id)s.%(ext)s',
             'quiet': False,
             'merge_output_format': 'mp4',
-            'socket_timeout': 12,
+            'socket_timeout': 10,
             'retries': 1,
             'extractor_retries': 1,
             'extractor_args': {
                 'tiktok': {
-                    'api_hostname': ['api16-normal-c-useast1a.tiktokv.com'],
                     'device_id': [_generate_device_id()],
                 }
             },
@@ -66,13 +65,12 @@ class TiktokVideoDownloader(BaseDownloader):
         use_proxy: bool = True,
         worker_timeout: int = 120,
     ) -> Dict[str, Any]:
-        # === Шаг 1a: yt-dlp (через прокси, если активен) ===
-        has_proxy = bool(use_proxy and self.proxy_url)
-        logger.info(f"TikTok Шаг 1: yt-dlp ({'через прокси' if has_proxy else 'напрямую'}) для {url}")
+        # === Шаг 1: yt-dlp (BaseDownloader сам проверяет живость прокси и ретраит напрямую при сбое прокси) ===
+        logger.info(f"TikTok Шаг 1: yt-dlp для {url}")
         result = await super().download(
             url,
             progress_callback=progress_callback,
-            use_proxy=has_proxy,
+            use_proxy=use_proxy,
             worker_timeout=worker_timeout,
         )
         if result.get('success'):
@@ -83,21 +81,6 @@ class TiktokVideoDownloader(BaseDownloader):
         # Если файл превышает лимит 50 МБ — дальше пробовать бессмысленно
         if '50 мб' in primary_error.lower():
             return result
-
-        # === Шаг 1b: если прокси отвалился по сети/таймауту — быстрый ретрай напрямую ===
-        if has_proxy and _is_network_error(primary_error):
-            logger.warning(f"TikTok yt-dlp через прокси не удался ({primary_error}). Пробую напрямую без прокси...")
-            direct_result = await super().download(
-                url,
-                progress_callback=progress_callback,
-                use_proxy=False,
-                worker_timeout=90,
-            )
-            if direct_result.get('success'):
-                return direct_result
-            primary_error = direct_result.get('error', primary_error)
-            if '50 мб' in primary_error.lower():
-                return direct_result
 
         # === Шаг 2: собственный лёгкий HTML-парсер на curl_cffi.Session (с сохранением кук) ===
         logger.info("TikTok Шаг 2: Пробую собственный HTML-парсер (curl_cffi.Session)...")

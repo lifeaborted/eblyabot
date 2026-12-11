@@ -2,6 +2,7 @@ import asyncio
 import importlib.metadata
 import logging
 import os
+import re
 import sys
 from typing import Optional, Tuple
 
@@ -10,6 +11,13 @@ import aiohttp
 from downloaders.factory import download_semaphore
 
 logger = logging.getLogger(__name__)
+
+
+def normalize_version_tuple(version_str: Optional[str]) -> Tuple[int, ...]:
+    """Приводит версии вида '2026.12.06' и '2026.12.6' к одинаковому кортежу (2026, 12, 6)."""
+    if not version_str:
+        return ()
+    return tuple(int(part) for part in re.findall(r'\d+', version_str))
 
 
 def get_installed_ytdlp_version() -> str:
@@ -44,7 +52,10 @@ async def check_and_update_ytdlp(force: bool = False) -> Tuple[bool, str]:
     current = get_installed_ytdlp_version()
     latest = await fetch_latest_pypi_version('yt-dlp')
 
-    if not force and latest and current == latest:
+    cur_tuple = normalize_version_tuple(current)
+    lat_tuple = normalize_version_tuple(latest)
+
+    if not force and latest and (current == latest or (cur_tuple and cur_tuple == lat_tuple)):
         return False, f"yt-dlp актуален ({current})"
 
     if not force and not latest:

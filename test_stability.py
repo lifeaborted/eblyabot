@@ -16,7 +16,7 @@ from aiogram.methods import AnswerInlineQuery
 
 import database
 import web_server
-from downloaders.base import BaseDownloader
+from downloaders.base import BaseDownloader, check_proxy_tunnel_alive, reset_proxy_health_cache
 from downloaders.instagram import InstagramDownloader
 from downloaders.tiktok_slideshow import TiktokSlideshowDownloader
 from downloaders.tiktok_video import TiktokVideoDownloader
@@ -25,7 +25,7 @@ from handlers import inline as inline_handler
 from handlers import messages as messages_handler
 from utils.format import build_inline_slideshow_caption, format_caption, strip_html_tags
 from utils.url_resolver import normalize_url_sync
-from utils.ytdlp_updater import check_and_update_ytdlp, get_installed_ytdlp_version
+from utils.ytdlp_updater import check_and_update_ytdlp, get_installed_ytdlp_version, normalize_version_tuple
 
 
 class ConfigAndDatabaseTests(unittest.IsolatedAsyncioTestCase):
@@ -305,28 +305,36 @@ class DownloaderAndCascadeTests(unittest.IsolatedAsyncioTestCase):
             ig_opts = ig.get_ydl_opts()
             self.assertIn("filesize_approx", ig_opts["format"])
 
+    async def test_proxy_healthcheck_caches_dead_tunnel_and_base_retries_direct(self):
+        reset_proxy_health_cache()
+        with patch("downloaders.base.requests.get", side_effect=OSError("timed out")) as mock_get:
+            self.assertFalse(check_proxy_tunnel_alive("socks5h://127.0.0.1:1080"))
+            # Повторный вызов берётся из кэша без сетевого запроса
+            self.assertFalse(check_proxy_tunnel_alive("socks5h://127.0.0.1:1080"))
+            self.assertEqual(mock_get.call_count, 1)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            yt = YoutubeDownloader(tmpdir)
+            proxies_used = []
+
+            async def fake_subproc(payload, progress_callback=None, worker_timeout=180):
+                proxies_used.append(payload.get("proxy_url"))
+                if payload.get("proxy_url"):
+                    return {"success": False, "error": "SocksHTTPSConnection timed out"}
+                return {"success": True, "media_type": "video", "file_path": "/tmp/yt.mp4", "title": "ok"}
+
+            with patch.object(BaseDownloader, "proxy_url", new_callable=unittest.mock.PropertyMock, return_value="socks5h://127.0.0.1:1080"), \
+                 patch.object(BaseDownloader, "_run_ytdlp_subprocess", side_effect=fake_subproc):
+                res = await yt.download("https://youtu.be/o9ntjeKnPus")
+            self.assertTrue(res["success"])
+            self.assertEqual(proxies_used, ["socks5h://127.0.0.1:1080", None])
+
     async def test_tiktok_video_3_stage_cascade(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             dl = TiktokVideoDownloader(tmpdir)
 
-            # Кейс 1: прокси дал curl (28) timeout -> ретрай напрямую успешно качает
-            calls = []
-
-            async def fake_base_download(self_dl, url, progress_callback=None, use_proxy=True, worker_timeout=120):
-                calls.append(use_proxy)
-                if use_proxy:
-                    return {"success": False, "error": "Failed to perform, curl: (28) Connection timed out after 20002 milliseconds"}
-                return {"success": True, "media_type": "video", "file_path": "/tmp/a.mp4", "title": "ok"}
-
-            with patch.object(BaseDownloader, "proxy_url", new_callable=unittest.mock.PropertyMock, return_value="socks5h://127.0.0.1:1080"), \
-                 patch.object(BaseDownloader, "download", new=fake_base_download):
-                res = await dl.download("https://www.tiktok.com/@u/video/1")
-            self.assertTrue(res["success"])
-            self.assertEqual(calls, [True, False])
-
-            # Кейс 2: yt-dlp (proxy + direct) и HTML-парсер упали -> срабатывает TikWM (шаг 3)
-            with patch.object(BaseDownloader, "proxy_url", new_callable=unittest.mock.PropertyMock, return_value="socks5h://127.0.0.1:1080"), \
-                 patch.object(BaseDownloader, "download", new=AsyncMock(return_value={"success": False, "error": "curl: (28) timed out"})), \
+            # Кейс 1: yt-dlp (включая внутренний ретрай напрямую) и HTML-парсер упали -> срабатывает TikWM (шаг 3)
+            with patch.object(BaseDownloader, "download", new=AsyncMock(return_value={"success": False, "error": "curl: (28) timed out"})), \
                  patch.object(TiktokVideoDownloader, "_sync_html_fallback", return_value={"success": False, "error": "html fail"}) as m_html, \
                  patch.object(TiktokVideoDownloader, "_sync_tikwm_fallback", return_value={"success": True, "media_type": "video", "file_path": "/tmp/b.mp4"}) as m_tikwm:
                 res2 = await dl.download("https://www.tiktok.com/@u/video/2")
@@ -334,9 +342,8 @@ class DownloaderAndCascadeTests(unittest.IsolatedAsyncioTestCase):
             m_html.assert_called_once()
             m_tikwm.assert_called_once()
 
-            # Кейс 3: ошибка > 50 МБ -> каскад останавливается сразу
-            with patch.object(BaseDownloader, "proxy_url", new_callable=unittest.mock.PropertyMock, return_value="socks5h://127.0.0.1:1080"), \
-                 patch.object(BaseDownloader, "download", new=AsyncMock(return_value={"success": False, "error": "Файл превышает лимит 50 МБ"})), \
+            # Кейс 2: ошибка > 50 МБ -> каскад останавливается сразу
+            with patch.object(BaseDownloader, "download", new=AsyncMock(return_value={"success": False, "error": "Файл превышает лимит 50 МБ"})), \
                  patch.object(TiktokVideoDownloader, "_sync_html_fallback") as m_html_skip:
                 res3 = await dl.download("https://www.tiktok.com/@u/video/3")
             self.assertFalse(res3["success"])
@@ -425,12 +432,14 @@ class WebServerAndUpdaterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp2.status, 400)
 
     async def test_ytdlp_updater_skips_when_up_to_date(self):
+        self.assertEqual(normalize_version_tuple("2026.12.06"), normalize_version_tuple("2026.12.6"))
         ver = get_installed_ytdlp_version()
         self.assertNotEqual(ver, "")
-        with patch("utils.ytdlp_updater.fetch_latest_pypi_version", new=AsyncMock(return_value=ver)):
+        with patch("utils.ytdlp_updater.fetch_latest_pypi_version", new=AsyncMock(return_value="2026.12.6")), \
+             patch("utils.ytdlp_updater.get_installed_ytdlp_version", return_value="2026.12.06"):
             updated, msg = await check_and_update_ytdlp(force=False)
         self.assertFalse(updated)
-        self.assertIn(ver, msg)
+        self.assertIn("2026.12.06", msg)
 
 
 if __name__ == "__main__":

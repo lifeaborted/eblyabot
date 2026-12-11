@@ -5,11 +5,12 @@ import re
 import socket
 import subprocess
 import sys
+import time
 import logging
 import uuid
 import shutil
 from abc import ABC, abstractmethod
-from typing import Dict, Any, Callable, Optional
+from typing import Dict, Any, Callable, Optional, Tuple
 
 import requests
 
@@ -30,6 +31,62 @@ MAX_TELEGRAM_THUMB_SIZE = 200 * 1024
 
 PROGRESS_PREFIX = "__PROGRESS__:"
 RESULT_PREFIX = "__RESULT__:"
+
+PROXY_ALIVE_TTL = 60.0
+PROXY_DEAD_TTL = 180.0
+_proxy_health_cache: Dict[str, Tuple[bool, float]] = {}
+
+PROXY_TIMEOUT_MARKERS = (
+    'sockshttpsconnection',
+    'sockshttpconnection',
+    'socks5',
+    'proxyerror',
+    'timed out',
+    'curl: (28)',
+    'curl: (7)',
+    'curl: (97)',
+    'transporterror',
+    'failed to perform',
+)
+
+
+def _is_proxy_failure(error_text: str) -> bool:
+    low = (error_text or '').lower()
+    return any(m in low for m in PROXY_TIMEOUT_MARKERS)
+
+
+def mark_proxy_unhealthy(proxy_url: Optional[str]):
+    if proxy_url:
+        _proxy_health_cache[proxy_url] = (False, time.monotonic() + PROXY_DEAD_TTL)
+
+
+def reset_proxy_health_cache():
+    _proxy_health_cache.clear()
+
+
+def check_proxy_tunnel_alive(proxy_url: str, timeout: float = 2.5) -> bool:
+    """Проверяет, что SOCKS5/HTTP прокси реально пропускает трафик (а не просто слушает локальный порт)."""
+    now = time.monotonic()
+    cached = _proxy_health_cache.get(proxy_url)
+    if cached and now < cached[1]:
+        return cached[0]
+
+    alive = False
+    try:
+        resp = requests.get(
+            'https://1.1.1.1/cdn-cgi/trace',
+            proxies={'http': proxy_url, 'https': proxy_url},
+            timeout=timeout,
+        )
+        alive = resp.status_code == 200
+    except Exception:
+        alive = False
+
+    ttl = PROXY_ALIVE_TTL if alive else PROXY_DEAD_TTL
+    _proxy_health_cache[proxy_url] = (alive, now + ttl)
+    if not alive:
+        logger.warning(f"Прокси {proxy_url} не отвечает (туннель мёртв). Пропускаю прокси на {int(PROXY_DEAD_TTL)}с.")
+    return alive
 
 DEFAULT_IMAGE_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36'
@@ -207,8 +264,7 @@ class BaseDownloader(ABC):
         os.makedirs(self.download_dir, exist_ok=True)
 
     @property
-    def proxy_url(self) -> Optional[str]:
-        """Возвращает прокси из .env или локальный wireproxy (127.0.0.1:1080), если он запущен"""
+    def _candidate_proxy_url(self) -> Optional[str]:
         env_proxy = os.getenv('PROXY_URL')
         if env_proxy:
             return env_proxy
@@ -217,6 +273,16 @@ class BaseDownloader(ABC):
                 return 'socks5h://127.0.0.1:1080'
         except OSError:
             return None
+
+    @property
+    def proxy_url(self) -> Optional[str]:
+        """Возвращает рабочий прокси (из PROXY_URL или wireproxy), если туннель реально пропускает трафик."""
+        candidate = self._candidate_proxy_url
+        if not candidate:
+            return None
+        if check_proxy_tunnel_alive(candidate):
+            return candidate
+        return None
 
     @property
     def proxies(self) -> Optional[Dict[str, str]]:
@@ -368,7 +434,7 @@ class BaseDownloader(ABC):
         run_id = uuid.uuid4().hex
         opts['outtmpl'] = opts['outtmpl'].replace('%(id)s', f'%(id)s_{run_id}')
 
-        active_proxy = self.proxy_url if use_proxy else None
+        active_proxy = (await asyncio.to_thread(lambda: self.proxy_url)) if use_proxy else None
         if active_proxy:
             opts['proxy'] = active_proxy
         else:
@@ -390,8 +456,8 @@ class BaseDownloader(ABC):
         opts['postprocessor_args'] = {'ffmpeg': ['-threads', '1']}
         opts['concurrent_fragment_downloads'] = 1
         opts.setdefault('source_address', '0.0.0.0')
-        opts.setdefault('socket_timeout', 15)
-        opts.setdefault('retries', 2)
+        opts.setdefault('socket_timeout', 12)
+        opts.setdefault('retries', 1)
         opts.setdefault('extractor_retries', 1)
 
         payload = {
@@ -411,6 +477,17 @@ class BaseDownloader(ABC):
             )
             if not result.get('success'):
                 self._cleanup_run_files(run_id)
+                # Если прокси отвалился по таймауту во время загрузки — помечаем его мёртвым и сразу пробуем напрямую
+                if active_proxy and _is_proxy_failure(result.get('error', '')):
+                    mark_proxy_unhealthy(active_proxy)
+                    logger.warning(f"Прокси {active_proxy} дал сбой ({result.get('error')}). Повторяю загрузку напрямую...")
+                    return await BaseDownloader.download(
+                        self,
+                        url,
+                        progress_callback=progress_callback,
+                        use_proxy=False,
+                        worker_timeout=worker_timeout,
+                    )
             return result
         except asyncio.CancelledError:
             self._cleanup_run_files(run_id)
