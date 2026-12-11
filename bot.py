@@ -3,10 +3,11 @@ import logging
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 
-from config import BOT_TOKEN
+from config import BOT_TOKEN, YTDLP_AUTO_UPDATE_HOURS
 import database
 from web_server import start_web_server
 from utils.logger import setup_global_logger
+from utils.ytdlp_updater import ytdlp_auto_update_loop
 
 # Создаем локальный логер стандартным способом
 logger = logging.getLogger(__name__)
@@ -20,6 +21,7 @@ async def main():
     await database.init_db()
     logger.info("База данных инициализирована")
     asyncio.create_task(start_web_server())
+    asyncio.create_task(ytdlp_auto_update_loop(YTDLP_AUTO_UPDATE_HOURS))
 
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode='HTML'))
     dp = Dispatcher()

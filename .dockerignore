@@ -8,4 +8,11 @@ venv/
 *.db
 downloads/
 *.log
+*.webm
+*.exe
+cookies.txt.bak
+code.md
+repomix-output.md
+test.py
+logs.txt
 .DS_Store~

@@ -26,9 +26,14 @@ class InstagramDownloader(BaseDownloader):
             'merge_output_format': 'mp4',
             'ignore_no_formats_error': True,
             'format': (
+                'bestvideo[vcodec^=avc1][filesize<42M]+bestaudio[acodec^=mp4a][filesize<6M]/'
+                'bestvideo[vcodec^=avc1][filesize_approx<42M]+bestaudio[acodec^=mp4a][filesize_approx<6M]/'
                 'bestvideo[filesize<42M]+bestaudio[filesize<6M]/'
+                'bestvideo[filesize_approx<42M]+bestaudio[filesize_approx<6M]/'
                 'bestvideo[vbr<=3500]+bestaudio/'
+                'best[ext=mp4][filesize<48M]/'
                 'best[filesize<48M]/'
+                'best[filesize_approx<48M]/'
                 'bestvideo[height<=720]+bestaudio/'
                 'best'
             ),
@@ -47,9 +52,9 @@ class InstagramDownloader(BaseDownloader):
         match = re.search(r'/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)', url)
         return match.group(1) if match else None
 
-    async def download(self, url: str, progress_callback: Optional[Callable] = None) -> Dict[str, Any]:
+    async def download(self, url: str, progress_callback: Optional[Callable] = None, use_proxy: bool = True, worker_timeout: int = 180) -> Dict[str, Any]:
         logger.info(f"Instagram Попытка 1: Запуск yt-dlp для {url}")
-        result = await super().download(url, progress_callback)
+        result = await super().download(url, progress_callback=progress_callback, use_proxy=use_proxy, worker_timeout=worker_timeout)
         if result.get('success'):
             return result
 
@@ -69,7 +74,7 @@ class InstagramDownloader(BaseDownloader):
 
         run_id = uuid.uuid4().hex[:6]
         active_proxies = self.proxies
-        video_url, image_urls, author, caption = self._get_post_data(shortcode, active_proxies)
+        video_url, image_urls, author, caption, thumb_url = self._get_post_data(shortcode, active_proxies)
 
         headers = {
             'User-Agent': USER_AGENT,
@@ -80,7 +85,12 @@ class InstagramDownloader(BaseDownloader):
             try:
                 video_path = os.path.join(self.download_dir, f"ig_{shortcode}_{run_id}.mp4")
                 if self._download_file(video_url, video_path, headers, active_proxies, 20):
-                    thumb_path = self._generate_thumbnail(video_path)
+                    thumb_path = self._generate_thumbnail(
+                        video_path,
+                        thumbnail_url=thumb_url,
+                        headers=headers,
+                        proxies=active_proxies,
+                    )
                     return {
                         'success': True,
                         'media_type': 'video',
@@ -124,7 +134,7 @@ class InstagramDownloader(BaseDownloader):
             'error': 'Не удалось получить медиа из Instagram. Возможно, аккаунт приватный или имеет возрастные ограничения.'
         }
 
-    def _get_post_data(self, shortcode: str, active_proxies: Optional[dict]) -> Tuple[Optional[str], List[str], str, str]:
+    def _get_post_data(self, shortcode: str, active_proxies: Optional[dict]) -> Tuple[Optional[str], List[str], str, str, Optional[str]]:
         logger.info(f"Instagram Попытка 2: Запрос к GraphQL для {shortcode}...")
         try:
             gql_headers = {
@@ -199,45 +209,49 @@ class InstagramDownloader(BaseDownloader):
                     raw_cap = re.sub(r'<[^>]+>', ' ', cap_match.group(1))
                     caption = html.unescape(re.sub(r'\s+', ' ', raw_cap)).strip()
 
+                img_matches = re.findall(r'class="EmbeddedMediaImage"[^>]+src="([^"]+)"', text)
+                clean_imgs = [html.unescape(u) for u in img_matches]
+
                 video_match = re.search(r'\\?"video_url\\?":\s*\\?"([^"\\]+)', text)
                 if video_match:
                     v_url = video_match.group(1).encode('utf-8').decode('unicode_escape').replace(r'\/', '/')
-                    return v_url, [], author, caption
+                    return v_url, [], author, caption, (clean_imgs[0] if clean_imgs else None)
 
-                img_matches = re.findall(r'class="EmbeddedMediaImage"[^>]+src="([^"]+)"', text)
-                if img_matches:
-                    clean_imgs = [html.unescape(u) for u in img_matches]
-                    return None, clean_imgs, author, caption
+                if clean_imgs:
+                    return None, clean_imgs, author, caption, None
 
         except Exception as e:
             logger.warning(f"Ошибка парсинга Instagram Embed: {e}")
 
-        return None, [], "Unknown", ""
+        return None, [], "Unknown", "", None
 
-    def _parse_media_dict(self, media: dict) -> Tuple[Optional[str], List[str], str, str]:
+    def _parse_media_dict(self, media: dict) -> Tuple[Optional[str], List[str], str, str, Optional[str]]:
         author = media.get('owner', {}).get('username', 'Unknown')
         caption_edges = media.get('edge_media_to_caption', {}).get('edges', [])
         caption = caption_edges[0].get('node', {}).get('text', '') if caption_edges else ''
+        thumb_url = media.get('display_url')
 
         sidecar = media.get('edge_sidecar_to_children', {}).get('edges', [])
         if sidecar:
             images = []
             first_video = None
+            first_video_thumb = None
             for edge in sidecar:
                 node = edge.get('node', {})
                 if node.get('is_video') and node.get('video_url') and not first_video:
                     first_video = node['video_url']
+                    first_video_thumb = node.get('display_url') or thumb_url
                 elif node.get('display_url'):
                     images.append(node['display_url'])
             if images:
-                return None, images, author, caption
+                return None, images, author, caption, None
             if first_video:
-                return first_video, [], author, caption
+                return first_video, [], author, caption, first_video_thumb
 
         if media.get('is_video') and media.get('video_url'):
-            return media['video_url'], [], author, caption
+            return media['video_url'], [], author, caption, thumb_url
 
         if media.get('display_url'):
-            return None, [media['display_url']], author, caption
+            return None, [media['display_url']], author, caption, None
 
-        return None, [], author, caption
+        return None, [], author, caption, None

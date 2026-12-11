@@ -42,8 +42,16 @@ async def serve_video(request):
 async def api_download(request):
     # shortcut: idle files expire on the next download; add a timer if idle disk use matters.
     await asyncio.to_thread(cleanup_old_web_files)
-    data = await request.json()
-    url = await resolve_url(data.get('url', ''))
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({'success': False, 'error': 'Invalid JSON'}, status=400)
+
+    raw_url = data.get('url', '') if isinstance(data, dict) else ''
+    if not isinstance(raw_url, str) or not raw_url.strip().startswith(('http://', 'https://')):
+        return web.json_response({'success': False, 'error': 'Invalid URL'}, status=400)
+
+    url = await resolve_url(raw_url)
 
     existing = await database.get_video_by_url(url)
     if existing and existing.get('file_path') and os.path.exists(existing['file_path']):
@@ -78,7 +86,12 @@ async def api_download(request):
 
 
 async def api_send(request):
-    data = await request.json()
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({'success': False, 'error': 'Invalid JSON'}, status=400)
+    if not isinstance(data, dict):
+        return web.json_response({'success': False, 'error': 'Invalid payload'}, status=400)
     chat_id = data.get('chat_id') or data.get('user_id')
 
     # aiogram 3 позволяет использовать Bot как асинхронный контекстный менеджер для закрытия сессии HTTP

@@ -36,6 +36,8 @@ EXPOSE 8080
 
 # Переменные окружения
 ENV PYTHONUNBUFFERED=1
+ENV MALLOC_ARENA_MAX=2
+ENV NODE_OPTIONS="--max-old-space-size=64"
 ENV DATABASE_DIR=/app/data
 ENV DOWNLOAD_DIR=/app/downloads
 

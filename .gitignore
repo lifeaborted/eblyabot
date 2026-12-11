@@ -1,6 +1,15 @@
 # Секретные данные
 .env
 cookies.txt
+cookies.txt.bak
+warp.conf
+warp/
+
+# Временные/служебные файлы
+code.md
+repomix-output.md
+test.py
+logs.txt
 
 # База данных
 *.db

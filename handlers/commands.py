@@ -5,6 +5,7 @@ from aiogram.filters import CommandStart, Command, CommandObject
 from aiogram.types import FSInputFile
 from config import ADMIN_ID, SERVER_URL
 import database
+from utils.ytdlp_updater import check_and_update_ytdlp
 import logging
 logger = logging.getLogger(__name__)
 router = Router()
@@ -148,3 +149,13 @@ async def command_logs(message: Message):
         await message.answer_document(FSInputFile("bot.log"))
     else:
         await message.answer("Файл логов не найден на сервере.")
+
+
+@router.message(Command("update_ytdlp"))
+async def command_update_ytdlp(message: Message):
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return await message.answer("У вас нет прав для выполнения этой команды.")
+
+    status = await message.answer("Проверяю обновления yt-dlp...")
+    _, result_text = await check_and_update_ytdlp(force=False)
+    await status.edit_text(result_text, parse_mode=None)

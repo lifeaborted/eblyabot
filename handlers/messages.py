@@ -3,8 +3,11 @@ import re
 import json
 import asyncio
 import logging
+from typing import List, Optional
+
 from aiogram import Router, F, Bot
 from aiogram.types import Message, FSInputFile, InputMediaPhoto
+
 from downloaders.factory import DownloaderFactory, download_media
 from utils.cleanup import temp_files_cleanup
 from config import DOWNLOAD_DIR
@@ -16,9 +19,34 @@ logger = logging.getLogger(__name__)
 router = Router()
 
 URL_REGEX = re.compile(
-    r'https?://(?:www\.|vm\.|vt\.|m\.|dd\.|kk\.)?(?:tiktok\.com|tt\.site|youtube\.com|youtu\.be|instagram\.com|ig\.me)/[^\s,]+',
-    re.IGNORECASE
+    r'https?://(?:www\.|vm\.|vt\.|m\.|mobile\.|music\.|dd\.|kk\.)?'
+    r'(?:tiktok\.com|tt\.site|vxtiktok\.com|tnktok\.com|youtube\.com|youtu\.be|'
+    r'instagram\.com|ddinstagram\.com|vxinstagram\.com|kkinstagram\.com|ig\.me)/[^\s,]+',
+    re.IGNORECASE,
 )
+
+_cached_bot_username: Optional[str] = None
+
+
+async def _get_bot_username(bot: Bot) -> Optional[str]:
+    global _cached_bot_username
+    if _cached_bot_username is None:
+        me = await bot.get_me()
+        _cached_bot_username = me.username.lower() if me.username else ''
+    return _cached_bot_username or None
+
+
+def extract_urls(message: Message, text: str) -> List[str]:
+    candidates: List[str] = [
+        match.group(0).rstrip('.,;!?)"]\'')
+        for match in URL_REGEX.finditer(text)
+    ]
+    entities = message.entities if message.text else message.caption_entities
+    if entities:
+        for ent in entities:
+            if ent.type == 'text_link' and ent.url and URL_REGEX.match(ent.url):
+                candidates.append(ent.url.rstrip('.,;!?)"]\''))
+    return list(dict.fromkeys(candidates))
 
 
 def chunk_list(lst: list, n: int):
@@ -26,27 +54,42 @@ def chunk_list(lst: list, n: int):
         yield lst[i:i + n]
 
 
+def _thread_kwargs(target_chat_id: int, message: Message) -> dict:
+    if target_chat_id == message.chat.id and getattr(message, 'message_thread_id', None):
+        return {'message_thread_id': message.message_thread_id}
+    return {}
+
+
 @router.message(F.text | F.caption)
 async def handle_message(message: Message, bot: Bot):
-    text = (message.text or message.caption).strip()
-    user_id = message.from_user.id
+    if not message.from_user:
+        return
 
-    logger.info(f"--- [USER: {user_id}] Входящее сообщение: {text} ---")
+    text = (message.text or message.caption or '').strip()
+    if not text:
+        return
 
     is_private = message.chat.type == 'private'
-    is_reply_to_bot = message.reply_to_message and message.reply_to_message.from_user.id == bot.id
-    me = await bot.get_me()
-    is_mentioned = me.username and (f"@{me.username.lower()}" in text.lower())
-    is_via_bot = message.via_bot and message.via_bot.id == bot.id
+    reply_user = message.reply_to_message.from_user if message.reply_to_message else None
+    is_reply_to_bot = bool(reply_user and reply_user.id == bot.id)
+    is_via_bot = bool(message.via_bot and message.via_bot.id == bot.id)
+
+    is_mentioned = False
+    if not (is_private or is_reply_to_bot or is_via_bot):
+        bot_username = await _get_bot_username(bot)
+        is_mentioned = bool(bot_username and f"@{bot_username}" in text.lower())
 
     if not (is_private or is_reply_to_bot or is_mentioned or is_via_bot):
         return
 
-    urls = list(dict.fromkeys(match.group(0).rstrip('.,;!?)') for match in URL_REGEX.finditer(text)))
+    user_id = message.from_user.id
+    urls = extract_urls(message, text)
     if not urls:
         if is_private:
             await message.answer('Пожалуйста, отправьте одну или несколько ссылок на TikTok, YouTube или Instagram.')
         return
+
+    logger.info(f"--- [USER: {user_id}] Запрос в чате {message.chat.id} ({message.chat.type}), ссылок: {len(urls)} ---")
 
     try:
         await message.delete()
@@ -60,7 +103,10 @@ async def handle_message(message: Message, bot: Bot):
             await process_url(message, bot, user_id, url, status_msg)
         except Exception:
             logger.exception(f"[USER: {user_id}] Ошибка обработки ссылки: {url}")
-            await status_msg.edit_text(f'Не удалось обработать ссылку: {url}', parse_mode=None)
+            try:
+                await status_msg.edit_text(f'Не удалось обработать ссылку: {url}', parse_mode=None)
+            except Exception:
+                pass
 
 
 async def process_url(message: Message, bot: Bot, user_id: int, url: str, status_msg: Message):
@@ -106,7 +152,7 @@ async def process_url(message: Message, bot: Bot, user_id: int, url: str, status
         uploader_name,
         result.get('title', ''),
         result.get('description', ''),
-        result.get('tags', [])
+        result.get('tags', []),
     )
 
     logger.info(f"[USER: {user_id}] Скачивание завершено. Тип: {media_type}")
@@ -128,7 +174,10 @@ async def process_url(message: Message, bot: Bot, user_id: int, url: str, status
                     f"Видео слишком большое ({file_size_mb:.1f} МБ). Лимит Telegram для ботов — 50 МБ."
                 )
 
-            await status_msg.edit_text('Отправляю видео...')
+            try:
+                await status_msg.edit_text('Отправляю видео...')
+            except Exception:
+                pass
 
             sent = None
             for attempt in range(1, 4):
@@ -146,7 +195,7 @@ async def process_url(message: Message, bot: Bot, user_id: int, url: str, status
                         height=result.get('height'),
                         duration=result.get('duration'),
                         supports_streaming=True,
-                        request_timeout=120
+                        request_timeout=120,
                     )
                     break
                 except Exception as e:
@@ -175,17 +224,36 @@ async def process_url(message: Message, bot: Bot, user_id: int, url: str, status
                 file_path=file_path,
                 file_id=video_file_id,
                 title=safe_caption,
-                media_type='video'
+                media_type='video',
             )
             logger.info(f"[USER: {user_id}] Видео успешно отправлено и занесено в БД.")
 
         elif media_type == 'images':
             logger.info(f"[USER: {user_id}] Отправляю фото-карусель (картинок: {len(result['image_paths'])})...")
-            await status_msg.edit_text('Отправляю слайдшоу...')
+            try:
+                await status_msg.edit_text('Отправляю слайдшоу...')
+            except Exception:
+                pass
             saved_file_ids = []
             audio_file_id = None
+            thread_kw = _thread_kwargs(message.chat.id, message)
 
             for chunk_idx, chunk in enumerate(chunk_list(result['image_paths'], 10)):
+                if len(chunk) == 1:
+                    caption = safe_caption if chunk_idx == 0 else None
+                    try:
+                        msg = await bot.send_photo(
+                            message.chat.id,
+                            photo=FSInputFile(chunk[0]),
+                            caption=caption,
+                            **thread_kw,
+                        )
+                        if msg.photo:
+                            saved_file_ids.append(msg.photo[-1].file_id)
+                    except Exception as e:
+                        logger.error(f"[USER: {user_id}] Ошибка отправки одиночного фото: {e}")
+                    continue
+
                 media_group = []
                 for idx, img_path in enumerate(chunk):
                     caption = safe_caption if (chunk_idx == 0 and idx == 0) else None
@@ -194,7 +262,7 @@ async def process_url(message: Message, bot: Bot, user_id: int, url: str, status
                 current_group = list(media_group)
                 while current_group:
                     try:
-                        msgs = await bot.send_media_group(message.chat.id, media=current_group)
+                        msgs = await bot.send_media_group(message.chat.id, media=current_group, **thread_kw)
                         saved_file_ids.extend([m.photo[-1].file_id for m in msgs if m.photo])
                         break
                     except Exception as e:
@@ -207,7 +275,12 @@ async def process_url(message: Message, bot: Bot, user_id: int, url: str, status
                                 current_group.pop(bad_idx)
                                 if len(current_group) == 1:
                                     item = current_group[0]
-                                    msg = await bot.send_photo(message.chat.id, photo=item.media, caption=item.caption)
+                                    msg = await bot.send_photo(
+                                        message.chat.id,
+                                        photo=item.media,
+                                        caption=item.caption,
+                                        **thread_kw,
+                                    )
                                     saved_file_ids.append(msg.photo[-1].file_id)
                                     break
                                 continue
@@ -220,7 +293,7 @@ async def process_url(message: Message, bot: Bot, user_id: int, url: str, status
                         audio=FSInputFile(result['audio_path']),
                         caption="Оригинальный звук",
                         title="Оригинальный звук",
-                        performer=uploader_name
+                        performer=uploader_name,
                     )
                     audio_file_id = audio_msg.audio.file_id
                 except Exception as e:
@@ -249,7 +322,7 @@ async def process_url(message: Message, bot: Bot, user_id: int, url: str, status
                                 audio=audio_file_id,
                                 caption="Оригинальный звук",
                                 title="Оригинальный звук",
-                                performer=uploader_name
+                                performer=uploader_name,
                             )
                     except Exception as e:
                         logger.error(f"[USER: {user_id}] Ошибка пересылки слайдшоу в {f_chat}: {e}")
@@ -266,11 +339,14 @@ async def process_url(message: Message, bot: Bot, user_id: int, url: str, status
                     file_path=result['image_paths'][0] if result.get('image_paths') else None,
                     file_id=json.dumps(cache_data),
                     title=safe_caption,
-                    media_type='images'
+                    media_type='images',
                 )
                 logger.info(f"[USER: {user_id}] Слайдшоу и аудио успешно сохранены в БД.")
 
-    await status_msg.delete()
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
 
 
 async def send_from_cache(message: Message, bot: Bot, url: str, media_data: dict, status_msg: Message):
@@ -301,6 +377,7 @@ async def send_from_cache(message: Message, bot: Bot, url: str, media_data: dict
                 audio_id = None
 
             for chat_id in target_chats:
+                thread_kw = _thread_kwargs(chat_id, message)
                 try:
                     if photo_ids:
                         for chunk_idx, chunk in enumerate(chunk_list(photo_ids, 10)):
@@ -308,17 +385,22 @@ async def send_from_cache(message: Message, bot: Bot, url: str, media_data: dict
                                 InputMediaPhoto(
                                     type='photo',
                                     media=fid,
-                                    caption=safe_caption if (chunk_idx == 0 and idx == 0) else None
+                                    caption=safe_caption if (chunk_idx == 0 and idx == 0) else None,
                                 )
                                 for idx, fid in enumerate(chunk)
                             ]
                             if len(media_group) == 1:
-                                await bot.send_photo(chat_id, photo=media_group[0].media, caption=media_group[0].caption)
+                                await bot.send_photo(
+                                    chat_id,
+                                    photo=media_group[0].media,
+                                    caption=media_group[0].caption,
+                                    **thread_kw,
+                                )
                             else:
-                                await bot.send_media_group(chat_id, media=media_group)
+                                await bot.send_media_group(chat_id, media=media_group, **thread_kw)
 
                     if audio_id:
-                        await bot.send_audio(chat_id, audio=audio_id, caption="Оригинальный звук")
+                        await bot.send_audio(chat_id, audio=audio_id, caption="Оригинальный звук", **thread_kw)
                 except Exception as e:
                     if chat_id != message.chat.id:
                         await message.answer(f"Ошибка пересылки контента в чат {chat_id}.")
@@ -326,13 +408,17 @@ async def send_from_cache(message: Message, bot: Bot, url: str, media_data: dict
                         raise e
 
             logger.info(f"[USER: {user_id}] Слайдшоу из кэша отправлено всем получателям.")
-            await status_msg.delete()
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
 
         elif file_id:
             logger.info(f"[USER: {user_id}] Выгрузка видео по File ID: {file_id}")
             for chat_id in target_chats:
+                thread_kw = _thread_kwargs(chat_id, message)
                 try:
-                    await bot.send_video(chat_id, video=file_id, caption=safe_caption)
+                    await bot.send_video(chat_id, video=file_id, caption=safe_caption, **thread_kw)
                 except Exception as e:
                     if chat_id != message.chat.id:
                         await message.answer(f"Ошибка пересылки контента в чат {chat_id}.")
@@ -341,7 +427,10 @@ async def send_from_cache(message: Message, bot: Bot, url: str, media_data: dict
 
             await database.update_video_file_id(url, file_id)
             logger.info(f"[USER: {user_id}] Видео из кэша отправлено всем получателям.")
-            await status_msg.delete()
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
         else:
             logger.warning(f"[USER: {user_id}] Запись в кэше есть, но File ID отсутствует!")
             return await status_msg.edit_text('Файл не найден. Пожалуйста, отправьте ссылку еще раз.')
